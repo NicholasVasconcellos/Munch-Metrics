@@ -8,21 +8,58 @@ import { eq, and } from 'drizzle-orm'
 
 // ─── Internal: Server-side session verification ───────────────────────────────
 
+const NOT_AUTHENTICATED = 'Not authenticated'
+const GENERIC_ERROR = 'Something went wrong'
+
+/**
+ * Read the access token from the session cookie written by the browser
+ * client's cookie storage adapter (src/lib/auth/client.ts).
+ * The cookie holds the JSON session under supabase-js's default storage key.
+ */
+function readAccessToken(
+  cookieStore: { get(name: string): { value: string } | undefined },
+  supabaseUrl: string
+): string | null {
+  const storageKey = `sb-${new URL(supabaseUrl).hostname.split('.')[0]}-auth-token`
+  const raw = cookieStore.get(storageKey)?.value
+  if (!raw) return null
+
+  // Next.js normally URI-decodes cookie values; fall back to decoding here.
+  for (const candidate of [raw, safeDecode(raw)]) {
+    try {
+      const session: unknown = JSON.parse(candidate)
+      const token = (session as { access_token?: unknown } | null)?.access_token
+      if (typeof token === 'string' && token.length > 0) return token
+    } catch {
+      // not JSON — try the next candidate
+    }
+  }
+  return null
+}
+
+function safeDecode(value: string): string {
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    return value
+  }
+}
+
 async function getServerUser() {
   const cookieStore = await cookies()
+  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL!
 
-  // Build a server-side Supabase client that reads the auth cookie written
-  // by the browser client's cookie storage adapter.
+  const accessToken = readAccessToken(cookieStore, supabaseUrl)
+  if (!accessToken) return null
+
+  // Stateless server-side client: no session storage, no token refresh.
+  // (With persistSession: false supabase-js ignores a custom `storage`, so the
+  // token is read from the cookie above and passed in explicitly.)
   const client = createClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL!,
+    supabaseUrl,
     process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY!,
     {
       auth: {
-        storage: {
-          getItem: (key: string) => cookieStore.get(key)?.value ?? null,
-          setItem: () => {},
-          removeItem: () => {},
-        },
         persistSession: false,
         autoRefreshToken: false,
         detectSessionInUrl: false,
@@ -30,45 +67,53 @@ async function getServerUser() {
     }
   )
 
-  // getUser() validates the access token against Supabase — more secure than getSession()
-  const { data: { user } } = await client.auth.getUser()
+  // getUser(jwt) validates the access token against Supabase — the user id
+  // comes from the verified token, never from the client.
+  const { data: { user } } = await client.auth.getUser(accessToken)
   return user
 }
 
 // ─── Internal: Protected action middleware ────────────────────────────────────
 
+/**
+ * Run `fn` as the signed-in user. The user id always comes from the verified
+ * server-side session; actions never accept a user id from the caller.
+ */
 async function withAuth<T>(
-  claimedUserId: string,
   fn: (verifiedUserId: string) => Promise<T>
 ): Promise<{ success: true; data: T } | { success: false; error: string }> {
-  const serverUser = await getServerUser()
-  if (!serverUser || serverUser.id !== claimedUserId) {
-    return { success: false, error: 'Not authenticated' }
+  let verifiedUserId: string | undefined
+  try {
+    verifiedUserId = (await getServerUser())?.id
+  } catch (err) {
+    console.error('[auth/server] session check failed:', err)
+  }
+  if (!verifiedUserId) {
+    return { success: false, error: NOT_AUTHENTICATED }
   }
   try {
-    return { success: true, data: await fn(serverUser.id) }
+    return { success: true, data: await fn(verifiedUserId) }
   } catch (err) {
-    return { success: false, error: String(err) }
+    // Log the real error server-side; never send DB error text to the client.
+    console.error('[auth/server] action failed:', err)
+    return { success: false, error: GENERIC_ERROR }
   }
 }
 
 // ─── User Preferences ─────────────────────────────────────────────────────────
 
-export async function getUserPreferences(userId: string) {
-  try {
+export async function getUserPreferences() {
+  return withAuth(async (uid) => {
     const [prefs] = await db
       .select()
       .from(userPreferences)
-      .where(eq(userPreferences.userId, userId))
+      .where(eq(userPreferences.userId, uid))
 
-    return { success: true as const, data: prefs ?? null }
-  } catch (err) {
-    return { success: false as const, error: String(err) }
-  }
+    return prefs ?? null
+  })
 }
 
 export async function updateUserPreferences(
-  userId: string,
   prefs: {
     dietaryProfile?: Record<string, unknown>
     excludedFoods?: string[]
@@ -76,7 +121,7 @@ export async function updateUserPreferences(
     accentColor?: string
   }
 ) {
-  return withAuth(userId, async (uid) => {
+  return withAuth(async (uid) => {
     const [updated] = await db
       .insert(userPreferences)
       .values({
@@ -105,25 +150,20 @@ export async function updateUserPreferences(
 
 // ─── Saved Views ──────────────────────────────────────────────────────────────
 
-export async function getSavedViews(userId: string) {
-  try {
-    const views = await db
+export async function getSavedViews() {
+  return withAuth(async (uid) => {
+    return db
       .select()
       .from(savedViews)
-      .where(eq(savedViews.userId, userId))
-
-    return { success: true as const, data: views }
-  } catch (err) {
-    return { success: false as const, error: String(err) }
-  }
+      .where(eq(savedViews.userId, uid))
+  })
 }
 
 export async function saveView(
-  userId: string,
   name: string,
   configJson: Record<string, unknown>
 ) {
-  return withAuth(userId, async (uid) => {
+  return withAuth(async (uid) => {
     const shareSlug = crypto.randomUUID().replace(/-/g, '').slice(0, 12)
 
     const [view] = await db
@@ -135,8 +175,8 @@ export async function saveView(
   })
 }
 
-export async function deleteView(userId: string, viewId: string) {
-  return withAuth(userId, async (uid) => {
+export async function deleteView(viewId: string) {
+  return withAuth(async (uid) => {
     await db
       .delete(savedViews)
       .where(and(eq(savedViews.id, viewId), eq(savedViews.userId, uid)))

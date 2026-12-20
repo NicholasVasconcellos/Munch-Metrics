@@ -64,7 +64,7 @@ echo ""
 echo "-- Auth server: session verification middleware --"
 assert_file_contains "$ROOT/src/lib/auth/server.ts" "getServerUser"
 assert_file_contains "$ROOT/src/lib/auth/server.ts" "withAuth"
-assert_file_contains "$ROOT/src/lib/auth/server.ts" "serverUser.id !== claimedUserId"
+assert_file_contains "$ROOT/src/lib/auth/server.ts" "await getServerUser()"
 assert_file_contains "$ROOT/src/lib/auth/server.ts" "Not authenticated"
 assert_file_contains "$ROOT/src/lib/auth/server.ts" "client.auth.getUser"
 
