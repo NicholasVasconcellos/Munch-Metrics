@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
 import { foodImages, foods } from '@/lib/db/schema'
 import { eq, sql } from 'drizzle-orm'
+import { isUuid } from '@/lib/validation'
+import { imageApiLimits } from '@/lib/rate-limit'
 
 const UNSPLASH_API_BASE = 'https://api.unsplash.com'
 const PEXELS_API_BASE = 'https://api.pexels.com/v1'
@@ -54,22 +56,51 @@ async function saveAndRespond(
       set: { imageUrl, thumbnailUrl, photographerName, photographerUrl, fetchedAt: new Date() },
     })
 
-  return NextResponse.json({
-    image_url: imageUrl,
-    thumbnail_url: thumbnailUrl,
-    source,
-    photographer_name: photographerName,
-    photographer_url: photographerUrl,
-    ...extra,
-  })
+  return NextResponse.json(
+    {
+      image_url: imageUrl,
+      thumbnail_url: thumbnailUrl,
+      source,
+      photographer_name: photographerName,
+      photographer_url: photographerUrl,
+      ...extra,
+    },
+    { headers: IMAGE_CACHE_HEADERS }
+  )
+}
+
+/** Stored images rarely change: let the browser reuse them for an hour. */
+const IMAGE_CACHE_HEADERS = { 'Cache-Control': 'private, max-age=3600' }
+
+/** Best-effort client id for rate limiting (proxy headers; shared bucket if absent). */
+function clientKey(request: NextRequest): string {
+  const forwarded = request.headers.get('x-forwarded-for')?.split(',')[0]?.trim()
+  return forwarded || request.headers.get('x-real-ip')?.trim() || 'unknown'
 }
 
 export async function GET(
-  _request: NextRequest,
+  request: NextRequest,
   { params }: { params: Promise<{ foodId: string }> }
 ) {
   const { foodId } = await params
 
+  // foods.id is a uuid column: reject anything else before touching the DB
+  if (!isUuid(foodId)) {
+    return NextResponse.json({ error: 'Invalid food id' }, { status: 400 })
+  }
+
+  try {
+    return await lookupImage(foodId.toLowerCase(), clientKey(request))
+  } catch (err) {
+    console.error('[api/images] lookup failed:', err instanceof Error ? err.message : err)
+    return NextResponse.json(
+      { error: 'Image lookup unavailable' },
+      { status: 503, headers: { 'Cache-Control': 'no-store' } }
+    )
+  }
+}
+
+async function lookupImage(foodId: string, client: string) {
   // Cache hit — return stored image without calling external APIs
   const cached = await db
     .select()
@@ -79,14 +110,17 @@ export async function GET(
 
   if (cached.length > 0) {
     const img = cached[0]
-    return NextResponse.json({
-      image_url: img.imageUrl,
-      thumbnail_url: img.thumbnailUrl,
-      source: img.source,
-      photographer_name: img.photographerName,
-      photographer_url: img.photographerUrl,
-      cached: true,
-    })
+    return NextResponse.json(
+      {
+        image_url: img.imageUrl,
+        thumbnail_url: img.thumbnailUrl,
+        source: img.source,
+        photographer_name: img.photographerName,
+        photographer_url: img.photographerUrl,
+        cached: true,
+      },
+      { headers: IMAGE_CACHE_HEADERS }
+    )
   }
 
   // Resolve food name for search query
@@ -132,9 +166,25 @@ export async function GET(
     )
   }
 
-  // --- Try Unsplash ---
+  // From here on we spend third-party API quota. The route is public, so cap
+  // how many cache misses one client can turn into outbound calls.
   const unsplashKey = process.env.UNSPLASH_ACCESS_KEY
-  if (unsplashKey) {
+  const pexelsKey = process.env.PEXELS_API_KEY
+  if ((unsplashKey || pexelsKey) && !imageApiLimits.perClient.tryConsume(client)) {
+    return NextResponse.json(
+      { error: 'Too many image lookups', placeholder: true, food_group: food.foodGroup },
+      {
+        status: 429,
+        headers: {
+          'Retry-After': String(imageApiLimits.perClient.retryAfterSeconds(client)),
+          'Cache-Control': 'no-store',
+        },
+      }
+    )
+  }
+
+  // --- Try Unsplash (skipped once this process has used its hourly budget) ---
+  if (unsplashKey && imageApiLimits.unsplash.tryConsume()) {
     try {
       const query = encodeURIComponent(`${simplified} food`)
       const response = await fetch(
@@ -168,8 +218,7 @@ export async function GET(
   }
 
   // --- Fallback: Pexels ---
-  const pexelsKey = process.env.PEXELS_API_KEY
-  if (pexelsKey) {
+  if (pexelsKey && imageApiLimits.pexels.tryConsume()) {
     try {
       const query = encodeURIComponent(`${simplified} food`)
       const response = await fetch(
