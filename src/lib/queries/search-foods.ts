@@ -6,7 +6,7 @@ import type { FoodComputed } from '@/types/food'
 import type { FoodFilters } from '@/types/filters'
 import type { SortConfig, GroupByField, TableQueryResult } from '@/types/table'
 import { SORT_COLUMN_MAP, NUTRIENT_COLUMN_MAP } from '@/lib/constants'
-import { MAX_EXTRA_NUTRIENTS } from '@/types/table'
+import { sanitizeSearchFoodsParams } from '@/lib/validation'
 
 interface SearchFoodsParams {
   filters?: FoodFilters
@@ -18,16 +18,18 @@ interface SearchFoodsParams {
 }
 
 
-export async function searchFoods({
-  filters = {},
-  sort = { field: 'name', direction: 'asc' },
-  groupBy = null,
-  extraNutrients = [],
-  page = 1,
-  pageSize = 50,
-}: SearchFoodsParams): Promise<TableQueryResult<FoodComputed>> {
-  // Cap extra nutrients to prevent query performance degradation
-  const safeExtraNutrients = extraNutrients.slice(0, MAX_EXTRA_NUTRIENTS)
+export async function searchFoods(
+  params: SearchFoodsParams = {}
+): Promise<TableQueryResult<FoodComputed>> {
+  // Server action = public endpoint: never trust the arguments (see validation.ts)
+  const {
+    filters,
+    sort,
+    groupBy,
+    extraNutrients: safeExtraNutrients,
+    page,
+    pageSize,
+  } = sanitizeSearchFoodsParams(params)
   const conditions: SQL[] = []
 
   // Text search using pg_trgm similarity
