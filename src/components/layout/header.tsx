@@ -216,7 +216,7 @@ export function Header() {
 
       if (u) {
         // On login: fetch saved preferences and apply them
-        const result = await getUserPreferences(u.id)
+        const result = await getUserPreferences()
         if (result.success && result.data) {
           const prefs = result.data
 
@@ -244,7 +244,7 @@ export function Header() {
           const accent = document.documentElement.dataset.accent
           if (accent) {
             // Fire-and-forget; errors are non-critical
-            updateUserPreferences(user.id, { accentColor: accent }).catch(() => {})
+            updateUserPreferences({ accentColor: accent }).catch(() => {})
           }
         }
       }
